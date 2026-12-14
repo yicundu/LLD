@@ -1,0 +1,8 @@
+# 统一换行符：脚本和工作流在 Linux runner 上必须是 LF，Windows 批处理必须是 CRLF
+* text=auto
+*.py    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.txt   text eol=lf
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
