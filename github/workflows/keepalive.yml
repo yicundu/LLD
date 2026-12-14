@@ -1,0 +1,131 @@
+name: betadash keep-alive
+
+# 目标地址与周期都由仓库变量控制，不用改本文件：
+#   Settings → Secrets and variables → Actions
+#   ┌ Variables 标签
+#   │   KEEPALIVE_URL            默认 https://betadash.lunes.host/servers/99764
+#   │   KEEPALIVE_INTERVAL_DAYS  默认 15
+#   │   KEEPALIVE_LOGIN          登录账号/邮箱（可选，仅在没有 Cookie 时才用）
+#   └ Secrets 标签
+#       KEEPALIVE_COOKIE         登录后的会话 Cookie（推荐，脚本优先使用它）
+#       KEEPALIVE_PASSWORD       登录密码（放 Secret 会在日志里自动打码）
+#
+# 认证优先级（脚本内 --engine auto 决定，本文件只用它判断要不要装 Chromium）：
+#   1. 配了 KEEPALIVE_COOKIE → http 引擎：直接带 Cookie 请求，1~3 秒完成，无额外依赖；
+#   2. 没配 Cookie、但配了账号密码 → browser 引擎：Playwright 启动 Chromium（xvfb 有头），
+#      主动点 Turnstile 复选框，通过后提交表单，再访问目标页；
+#   3. 都没有 → http 引擎直接请求，目标页需要登录时判失败并提示配置 Cookie。
+#   失败时会保存截图并作为 artifact 上传，便于定位是被人机验证拦住还是别的原因。
+#
+# 为什么不用 cron: "0 1 */15 * *"？
+#   GitHub 的 cron 只能表达"每月 1/16/31 号"，跨月会出现 1 天的间隔，不是真正的每 15 天。
+#   所以这里每天触发一次，由脚本读 state/last_run.txt 判断距上次成功访问是否满 15 天。
+#   附带好处：仓库每隔 15 天就有一次提交，避免"60 天无活动 GitHub 自动禁用定时工作流"。
+
+on:
+  schedule:
+    # 09:00 (UTC+8) 触发；GitHub 的 cron 用 UTC，且在高峰期可能延迟甚至偶尔跳过，
+    # 因为是每天跑 + 脚本自己节流，延迟或漏跑一次都不影响最终的 15 天周期。
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "忽略 15 天周期，立即访问一次（手动测试用）"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: betadash-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 只有走浏览器引擎才需要装 Chromium + xvfb；有 Cookie 时纯 HTTP，装它纯属浪费 60 秒
+      - name: Decide engine
+        id: decide
+        env:
+          KEEPALIVE_COOKIE: ${{ secrets.KEEPALIVE_COOKIE || vars.KEEPALIVE_COOKIE }}
+          KEEPALIVE_LOGIN: ${{ vars.KEEPALIVE_LOGIN || secrets.KEEPALIVE_LOGIN }}
+          KEEPALIVE_PASSWORD: ${{ secrets.KEEPALIVE_PASSWORD || vars.KEEPALIVE_PASSWORD }}
+        run: |
+          if [ -n "$KEEPALIVE_COOKIE" ]; then
+            echo "browser=false" >> "$GITHUB_OUTPUT"
+            echo "已配置 Cookie：走 http 引擎，跳过浏览器安装"
+          elif [ -n "$KEEPALIVE_LOGIN" ] && [ -n "$KEEPALIVE_PASSWORD" ]; then
+            echo "browser=true" >> "$GITHUB_OUTPUT"
+            echo "未配置 Cookie：走 browser 引擎，需要安装 Chromium"
+          else
+            echo "browser=false" >> "$GITHUB_OUTPUT"
+            echo "既无 Cookie 也无账号密码：走 http 引擎，预计判为未认证"
+          fi
+
+      - name: Install Playwright (chromium)
+        if: steps.decide.outputs.browser == 'true'
+        run: |
+          python -m pip install --quiet --disable-pip-version-check playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Visit betadash.lunes.host
+        env:
+          PYTHONUNBUFFERED: "1"
+          # 参数全部走仓库变量（Settings → Secrets and variables → Actions → Variables 标签）
+          # 未设置的变量会传入空串，脚本自动回退到内置默认值，所以不配也能跑
+          KEEPALIVE_URL: ${{ vars.KEEPALIVE_URL }}
+          KEEPALIVE_INTERVAL_DAYS: ${{ vars.KEEPALIVE_INTERVAL_DAYS }}
+          # 凭据：Secret 优先，没有则回退到 Variable（两种都能用）
+          KEEPALIVE_COOKIE: ${{ secrets.KEEPALIVE_COOKIE || vars.KEEPALIVE_COOKIE }}
+          KEEPALIVE_LOGIN: ${{ vars.KEEPALIVE_LOGIN || secrets.KEEPALIVE_LOGIN }}
+          KEEPALIVE_PASSWORD: ${{ secrets.KEEPALIVE_PASSWORD || vars.KEEPALIVE_PASSWORD }}
+        run: |
+          # --engine auto（默认）：有 Cookie 用 http，没有才走浏览器
+          ARGS="--state-file state/last_run.txt --no-log --engine auto"
+          # 用 github.event.inputs 而不是 inputs：定时触发时 inputs 上下文不存在
+          if [ "${{ github.event.inputs.force }}" = "true" ]; then
+            ARGS="$ARGS --force"
+          fi
+          echo "python keepalive_betadash.py $ARGS"
+          if [ "${{ steps.decide.outputs.browser }}" = "true" ]; then
+            # xvfb 提供虚拟显示器，有头 Chromium 过 Turnstile 的概率明显高于无头
+            xvfb-run -a python keepalive_betadash.py $ARGS --headed
+          else
+            python keepalive_betadash.py $ARGS
+          fi
+
+      # 失败时把截图带出来，方便判断是被人机验证拦住还是别的原因
+      - name: Upload failure screenshot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-screenshot
+          path: screenshots/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # 把"上次成功访问时间"提交回仓库，作为下一次的节流依据（runner 是临时的，本地文件留不住）
+      - name: Commit state
+        if: success()
+        run: |
+          if [ -z "$(git status --porcelain -- state/last_run.txt)" ]; then
+            echo "状态未变化（本次跳过），无需提交"
+            exit 0
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/last_run.txt
+          git commit -m "chore(keepalive): $(date -u '+%Y-%m-%d %H:%M UTC')"
+          git push
